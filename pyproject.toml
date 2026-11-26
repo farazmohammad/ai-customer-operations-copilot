@@ -1,0 +1,24 @@
+[project]
+name = "ai-customer-operations-copilot"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "alembic>=1.20.0",
+    "asyncpg>=0.31.0",
+    "fastapi>=0.141.1",
+    "google-genai>=2.24.0",
+    "langgraph>=1.2.12",
+    "pgvector>=0.5.0",
+    "pydantic-settings>=2.15.0",
+    "pydantic[email]>=2.13.5",
+    "sqlalchemy>=2.0.54",
+    "uvicorn>=0.53.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+    "pytest-asyncio>=1.4.0",
+]
