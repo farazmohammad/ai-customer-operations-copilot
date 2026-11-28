@@ -17,14 +17,16 @@ from app.schemas.approval import (
     ApprovalResponse,
 )
 
-from app.services.agent_action_service import (
-    complete_agent_action,
-    fail_agent_action,
-)
-
 from app.services.approval_service import (
     get_approval,
     get_pending_approvals,
+    get_locked_approval_context,
+)
+
+from app.services.execution_receipt_service import get_execution_receipt
+from app.services.execution_token_service import (
+    generate_execution_token,
+    hash_execution_token,
 )
 
 from app.services.safety_service import evaluate_action
@@ -85,6 +87,115 @@ def _approval_payload(approval) -> dict:
         "created_at": approval.created_at,
         "resolved_at": approval.resolved_at,
     }
+
+
+def _unknown_execution_result() -> dict:
+    return {
+        "success": False,
+        "error": "execution_outcome_unknown",
+        "message": "The execution outcome requires verification.",
+        "execution_status": "unknown",
+    }
+
+
+async def _finalize_execution(
+    approval_id: UUID,
+    action_id: UUID,
+    action_type: str,
+    tool_result: dict,
+) -> tuple[str, dict]:
+    """Finalize only an active claim, without overwriting a resolved action."""
+
+    async with SessionLocal() as db:
+        async with db.begin():
+            context = await get_locked_approval_context(db, approval_id)
+
+            if context is None:
+                raise RuntimeError("Execution context is missing.")
+
+            approval, agent_action = context
+
+            if (
+                agent_action.id != action_id
+                or agent_action.action_type != action_type
+                or approval.status != "approved"
+                or agent_action.status != "executing"
+                or agent_action.completed_at is not None
+            ):
+                raise RuntimeError("Execution claim is no longer active.")
+
+            claim = _parse_input_data(agent_action.result_data)
+
+            if (
+                claim.get("execution_status") != "claimed"
+                or claim.get("approval_id") != str(approval_id)
+                or claim.get("approved_by") != approval.approved_by
+                or claim.get("original_approval_reason") != approval.reason
+            ):
+                raise RuntimeError("Execution claim metadata mismatch.")
+
+            # Unknown outcomes must retain the original claim for recovery.
+            if tool_result.get("execution_status") == "unknown":
+                return "executing", _unknown_execution_result()
+
+            if (
+                not claim.get("execution_token_consumed_at")
+                or claim.get("execution_token_hash") is not None
+            ):
+                return "executing", _unknown_execution_result()
+
+            receipt = await get_execution_receipt(db, action_id)
+            succeeded = tool_result.get("success") is True
+
+            # A persisted receipt contradicts a reported failure.
+            if not succeeded and receipt is not None:
+                return "executing", _unknown_execution_result()
+
+            # Only cancellation currently supports protected execution.
+            # Require matching committed evidence before recording success.
+            if succeeded:
+                if (
+                    action_type != "cancel_order"
+                    or receipt is None
+                    or receipt.approval_id != approval_id
+                    or receipt.action_type != action_type
+                    or str(receipt.resource_id) != tool_result.get("order_id")
+                ):
+                    return "executing", _unknown_execution_result()
+
+                saved_result = json.loads(receipt.result_data)
+                reported_result = {
+                    key: value for key, value in tool_result.items()
+                    if key != "receipt_reused"
+                }
+
+                if (
+                    not isinstance(saved_result, dict)
+                    or saved_result != reported_result
+                    or saved_result.get("status") != "cancelled"
+                ):
+                    return "executing", _unknown_execution_result()
+
+                parameters = _parse_input_data(agent_action.input_data)
+                if receipt.customer_id != UUID(str(parameters.get("customer_id"))):
+                    return "executing", _unknown_execution_result()
+
+            execution_status = "completed" if succeeded else "failed"
+
+            # Preserve the original claim and append the terminal result.
+            agent_action.result_data = json.dumps(
+                {
+                    **claim,
+                    "execution_status": execution_status,
+                    "tool_result": tool_result,
+                },
+                default=str,
+            )
+            agent_action.status = execution_status
+            agent_action.completed_at = datetime.utcnow()
+
+        # Return a terminal status only after the audit transaction commits.
+        return execution_status, tool_result
 
 
 # -------------------------------------------------------------------
@@ -297,11 +408,14 @@ async def approve_approval(
             approval.approved_by = request.approved_by
             approval.resolved_at = datetime.utcnow()
 
+            execution_token = generate_execution_token()
             agent_action.status = "executing"
 
             agent_action.result_data = json.dumps(
                 {
                     "execution_status": "claimed",
+                    "execution_token_hash": hash_execution_token(execution_token),
+                    "execution_token_consumed_at": None,
                     "execution_started_at": datetime.utcnow().isoformat() + "Z",
                     "approval_id": str(approval.id),
                     "approved_by": request.approved_by,
@@ -332,6 +446,7 @@ async def approve_approval(
                 order_id=order_reference,
                 customer_id=str(customer_id),
                 approval_id=str(approval_id),
+                execution_token=execution_token,
             )
 
     except Exception:
@@ -339,51 +454,43 @@ async def approve_approval(
             "Approval execution failed unexpectedly: %s",
             approval_id,
         )
-
-        tool_result = {
-            "success": False,
-            "error": "execution_error",
-            "message": (
-                "The approved operation could not be completed."
-            ),
-        }
+        tool_result = _unknown_execution_result()
 
     # ---------------------------------------------------------------
-    # 3. Persist the actual execution outcome
+    # 3. Persist the confirmed execution outcome
     # ---------------------------------------------------------------
 
-    audit_result = {
-        "approval_id": str(approval_id),
-        "approved_by": request.approved_by,
-        "approver_comment": request.reason,
-        "original_approval_reason": original_reason,
-        "tool_result": tool_result,
-    }
+    if (
+        not isinstance(tool_result, dict)
+        or type(tool_result.get("success")) is not bool
+        or tool_result.get("error") == "execution_outcome_unknown"
+    ):
+        tool_result = _unknown_execution_result()
 
-    if tool_result.get("success") is True:
-
-        await complete_agent_action(
+    try:
+        execution_status, tool_result = await _finalize_execution(
+            approval_id=approval_id,
             action_id=action_id,
-            result_data=audit_result,
+            action_type=action_type,
+            tool_result=tool_result,
         )
 
-        execution_status = "completed"
-
-    else:
-
-        await fail_agent_action(
-            action_id=action_id,
-            result_data=audit_result,
+    except Exception:
+        logger.exception(
+            "Could not confirm execution audit finalization: %s",
+            approval_id,
         )
-
-        execution_status = "failed"
+        # The audit commit itself might have succeeded. Do not claim
+        # that the persisted action is definitely still executing.
+        execution_status = "unknown"
+        tool_result = _unknown_execution_result()
 
     # ---------------------------------------------------------------
     # 4. Return authorization and execution as distinct results
     # ---------------------------------------------------------------
 
     return {
-        "success": tool_result.get("success") is True,
+        "success": execution_status == "completed",
         "approval": {
             **approval_data,
             "approver_comment": request.reason,

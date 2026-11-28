@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 
 from app.api.routes import approvals
 from app.database.models import (
@@ -15,6 +15,7 @@ from app.database.models import (
     AgentAction,
     Approval,
 )
+from app.database.models.execution_receipt import ExecutionReceipt
 from app.database.session import SessionLocal, engine
 from app.services.tool_executor import execute_tool
 
@@ -181,6 +182,19 @@ async def main():
                 assert audit["original_approval_reason"] == original_reason
                 assert audit["execution_started_at"]
 
+                assert audit.get("execution_token_consumed_at")
+                assert "execution_token_hash" not in audit
+                assert "execution_token" not in audit
+                assert audit["tool_result"] == data["tool_result"]
+                assert audit["tool_result"]["success"] is False
+                receipt = (await db.execute(
+                    select(ExecutionReceipt).where(
+                        ExecutionReceipt.agent_action_id == action_id
+                    )
+                )).scalar_one_or_none()
+                assert receipt is None
+                print("PASS: Token consumed without creating a receipt")
+
                 print("PASS: Failure audit metadata preserved")
 
                 print(
@@ -225,6 +239,12 @@ async def main():
             if records_created:
 
                 async with SessionLocal() as db:
+
+                    await db.execute(
+                        delete(ExecutionReceipt).where(
+                            ExecutionReceipt.agent_action_id == action_id
+                        )
+                    )
 
                     for model, record_id in [
                         (Approval, approval_id),

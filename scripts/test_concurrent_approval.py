@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 
 from app.api.routes import approvals
 from app.database.models import (
@@ -16,6 +16,7 @@ from app.database.models import (
     AgentAction,
     Approval,
 )
+from app.database.models.execution_receipt import ExecutionReceipt
 from app.database.session import SessionLocal, engine
 
 
@@ -32,6 +33,7 @@ async def main():
 
     original_reason = "Concurrent approval test"
 
+    records_created = False
     execution_count = 0
 
     original_execute_tool = approvals.execute_tool
@@ -96,6 +98,7 @@ async def main():
 
             db.add(approval)
             await db.commit()
+            records_created = True
 
         print("PASS: Test records created")
 
@@ -210,6 +213,22 @@ async def main():
             assert audit["execution_started_at"]
             assert audit["tool_result"]["success"] is True
 
+            assert audit.get("execution_token_consumed_at")
+            assert "execution_token_hash" not in audit
+            assert "execution_token" not in audit
+            receipt = (await db.execute(
+                select(ExecutionReceipt).where(
+                    ExecutionReceipt.agent_action_id == action_id
+                )
+            )).scalar_one()
+            assert receipt.approval_id == approval_id
+            assert receipt.customer_id == customer_id
+            assert receipt.resource_id == order_id
+            assert receipt.action_type == "cancel_order"
+            assert json.loads(receipt.result_data) == audit["tool_result"]
+            assert audit["tool_result"] == successful_response.json()["tool_result"]
+            print("PASS: Exactly one matching receipt and consumed token")
+
             print("PASS: Audit metadata preserved")
 
         print("\nALL CONCURRENT APPROVAL TESTS PASSED")
@@ -218,24 +237,31 @@ async def main():
 
         try:
 
-            async with SessionLocal() as db:
-
-                for model, record_id in [
-                    (Approval, approval_id),
-                    (AgentAction, action_id),
-                    (Order, order_id),
-                    (Customer, customer_id),
-                ]:
+            if records_created:
+                async with SessionLocal() as db:
 
                     await db.execute(
-                        delete(model).where(
-                            model.id == record_id
+                        delete(ExecutionReceipt).where(
+                            ExecutionReceipt.agent_action_id == action_id
                         )
                     )
 
-                await db.commit()
+                    for model, record_id in [
+                        (Approval, approval_id),
+                        (AgentAction, action_id),
+                        (Order, order_id),
+                        (Customer, customer_id),
+                    ]:
 
-            print("CLEANUP: Temporary test records removed")
+                        await db.execute(
+                            delete(model).where(
+                                model.id == record_id
+                            )
+                        )
+
+                    await db.commit()
+
+                print("CLEANUP: Temporary test records removed")
 
         finally:
 

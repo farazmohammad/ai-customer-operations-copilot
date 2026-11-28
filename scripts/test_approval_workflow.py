@@ -6,16 +6,21 @@ from uuid import uuid4
 
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import delete
 
-from app.api.routes.approvals import router
-from app.database.models import (
-    Customer,
-    Order,
-    AgentAction,
-    Approval,
+from sqlalchemy import delete, select
+
+from app.api.routes import approvals
+
+from app.database.models.customer import Customer
+from app.database.models.order import Order
+from app.database.models.agent_action import AgentAction
+from app.database.models.approval import Approval
+from app.database.models.execution_receipt import (
+    ExecutionReceipt,
 )
+
 from app.database.session import SessionLocal, engine
+
 from app.services.tool_executor import execute_tool
 
 
@@ -26,88 +31,104 @@ async def main():
     action_id = uuid4()
     approval_id = uuid4()
 
-    order_number = 1000000000 + (
-        uuid4().int % 1000000000
+    order_number = (
+        100000000 + uuid4().int % 900000000
     )
 
-    original_reason = "Order cancellation requires approval"
-    approver = "integration_test_admin"
-    comment = "Approved for integration testing"
+    original_reason = "Cancellation requires approval."
+    approver_comment = "Approved for integration testing."
+    approver = "integration-test-admin"
+
+    fixtures_created = False
 
     try:
 
-        # STEP 1: Create isolated test records
+        # --------------------------------------------------
+        # 1. Create isolated test records.
+        # --------------------------------------------------
 
         async with SessionLocal() as db:
 
-            customer = Customer(
-                id=customer_id,
-                name="Integration Test Customer",
-                email=f"{customer_id.hex}@example.test",
-                phone=customer_id.hex[:20],
-            )
+            async with db.begin():
 
-            db.add(customer)
-            await db.flush()
+                customer = Customer(
+                    id=customer_id,
+                    name="Atomic Execution Test",
+                    email=f"{customer_id}@example.com",
+                    phone=str(customer_id.int % 10**10).zfill(10),
+                )
 
-            order = Order(
-                id=order_id,
-                customer_id=customer_id,
-                order_number=order_number,
-                product_name="Integration Test Product",
-                amount=Decimal("500.00"),
-                status="pending",
-            )
+                db.add(customer)
+                await db.flush()
 
-            action = AgentAction(
-                id=action_id,
-                conversation_id=None,
-                action_type="cancel_order",
-                risk_level="high",
-                status="pending",
-                input_data=json.dumps({
-                    "customer_id": str(customer_id),
-                    "order_id": str(order_id),
-                }),
-            )
+                order = Order(
+                    id=order_id,
+                    customer_id=customer_id,
+                    order_number=order_number,
+                    product_name="Test Product",
+                    amount=Decimal("999.00"),
+                    status="pending",
+                )
 
-            db.add_all([order, action])
-            await db.flush()
+                db.add(order)
+                await db.flush()
 
-            approval = Approval(
-                id=approval_id,
-                agent_action_id=action_id,
-                status="pending",
-                reason=original_reason,
-            )
+                action = AgentAction(
+                    id=action_id,
+                    conversation_id=None,
+                    action_type="cancel_order",
+                    risk_level="high",
+                    status="pending",
+                    input_data=json.dumps({
+                        "customer_id": str(customer_id),
+                        "order_number": order_number,
+                    }),
+                )
 
-            db.add(approval)
-            await db.commit()
+                db.add(action)
+                await db.flush()
+
+                approval = Approval(
+                    id=approval_id,
+                    agent_action_id=action_id,
+                    status="pending",
+                    reason=original_reason,
+                )
+
+                db.add(approval)
+
+        fixtures_created = True
 
         print("PASS: Test records created")
 
-        # STEP 2: Attempt execution without approval
+        # --------------------------------------------------
+        # 2. Execution without approval must fail.
+        # --------------------------------------------------
 
         async with SessionLocal() as db:
 
             result = await execute_tool(
                 db=db,
                 action="cancel_order",
-                order_id=str(order_id),
+                order_id=str(order_number),
                 customer_id=str(customer_id),
             )
 
             assert result["success"] is False
             assert result["error"] == "approval_required"
 
-            print("PASS: Unapproved execution blocked")
+        print("PASS: Execution without approval blocked")
 
-            # A pending approval must also be insufficient
+        # --------------------------------------------------
+        # 3. Pending approval must not authorize execution.
+        # --------------------------------------------------
+
+        async with SessionLocal() as db:
 
             result = await execute_tool(
                 db=db,
                 action="cancel_order",
-                order_id=str(order_id),
+                order_id=str(order_number),
                 customer_id=str(customer_id),
                 approval_id=str(approval_id),
             )
@@ -115,36 +136,28 @@ async def main():
             assert result["success"] is False
             assert result["error"] == "approval_not_granted"
 
-            print("PASS: Pending approval cannot execute")
+        print("PASS: Pending approval execution blocked")
 
-            order = await db.get(Order, order_id)
+        # --------------------------------------------------
+        # 4. Execute the real approval endpoint.
+        # --------------------------------------------------
 
-            assert order.status == "pending"
+        app = FastAPI()
+        app.include_router(approvals.router)
 
-            print("PASS: Order unchanged before approval")
-
-        # STEP 3: Call the real approval endpoint
-
-        test_app = FastAPI()
-        test_app.include_router(router)
-
-        transport = ASGITransport(app=test_app)
+        transport = ASGITransport(app=app)
 
         async with AsyncClient(
             transport=transport,
             base_url="http://test",
         ) as client:
 
-            endpoint = f"/approvals/{approval_id}/approve"
-
-            payload = {
-                "approved_by": approver,
-                "reason": comment,
-            }
-
             response = await client.post(
-                endpoint,
-                json=payload,
+                f"/approvals/{approval_id}/approve",
+                json={
+                    "approved_by": approver,
+                    "reason": approver_comment,
+                },
             )
 
             assert response.status_code == 200, response.text
@@ -152,28 +165,49 @@ async def main():
             data = response.json()
 
             assert data["success"] is True, data
-            assert data["agent_action"]["status"] == "completed"
+            assert data["approval"]["status"] == "approved"
 
-            print("PASS: Approval API executed successfully")
+            assert (
+                data["agent_action"]["status"]
+                == "completed"
+            )
 
-            # STEP 4: Verify persisted database state
+            assert data["tool_result"]["success"] is True
+
+            print("PASS: Approval endpoint executed successfully")
+
+            # ----------------------------------------------
+            # 5. Verify actual persisted database state.
+            # ----------------------------------------------
 
             async with SessionLocal() as db:
 
                 order = await db.get(Order, order_id)
-                approval = await db.get(Approval, approval_id)
-                action = await db.get(AgentAction, action_id)
+
+                action = await db.get(
+                    AgentAction,
+                    action_id,
+                )
+
+                approval = await db.get(
+                    Approval,
+                    approval_id,
+                )
+
+                assert order is not None
+                assert action is not None
+                assert approval is not None
 
                 assert order.status == "cancelled"
 
-                print("PASS: Order cancelled in database")
+                print("PASS: Order cancellation persisted")
 
                 assert approval.status == "approved"
                 assert approval.approved_by == approver
                 assert approval.reason == original_reason
                 assert approval.resolved_at is not None
 
-                print("PASS: Approval record verified")
+                print("PASS: Approval metadata preserved")
 
                 assert action.status == "completed"
                 assert action.completed_at is not None
@@ -183,37 +217,122 @@ async def main():
                 assert audit["execution_status"] == "completed"
                 assert audit["approval_id"] == str(approval_id)
                 assert audit["approved_by"] == approver
-                assert audit["approver_comment"] == comment
+
+                assert (
+                    audit["approver_comment"]
+                    == approver_comment
+                )
 
                 assert (
                     audit["original_approval_reason"]
                     == original_reason
                 )
 
-                assert audit["execution_started_at"]
+                assert audit.get("execution_started_at")
                 assert audit["tool_result"]["success"] is True
 
-                print("PASS: Audit metadata preserved")
+                print("PASS: Execution audit preserved")
 
-            # STEP 5: Attempt duplicate approval
+                # ------------------------------------------
+                # 6. Verify durable token consumption.
+                # ------------------------------------------
 
-            duplicate = await client.post(
-                endpoint,
-                json=payload,
+                assert audit.get(
+                    "execution_token_consumed_at"
+                )
+
+                assert (
+                    "execution_token_hash" not in audit
+                )
+
+                assert (
+                    "execution_token" not in audit
+                )
+
+                assert (
+                    "execution_token_hash"
+                    not in response.text
+                )
+
+                print("PASS: Execution token consumed")
+
+                # ------------------------------------------
+                # 7. Verify execution receipt.
+                # ------------------------------------------
+
+                result = await db.execute(
+                    select(ExecutionReceipt).where(
+                        ExecutionReceipt.agent_action_id
+                        == action_id
+                    )
+                )
+
+                receipts = result.scalars().all()
+
+                assert len(receipts) == 1
+
+                receipt = receipts[0]
+
+                assert receipt.approval_id == approval_id
+                assert receipt.agent_action_id == action_id
+                assert receipt.customer_id == customer_id
+                assert receipt.resource_id == order_id
+                assert receipt.action_type == "cancel_order"
+                assert receipt.created_at is not None
+
+                receipt_data = json.loads(
+                    receipt.result_data
+                )
+
+                assert receipt_data["success"] is True
+                assert receipt_data["order_id"] == str(order_id)
+
+                assert (
+                    receipt_data["order_number"]
+                    == order_number
+                )
+
+                assert (
+                    receipt_data["previous_status"]
+                    == "pending"
+                )
+
+                assert receipt_data["status"] == "cancelled"
+
+                assert receipt_data == data["tool_result"]
+                assert receipt_data == audit["tool_result"]
+
+                receipt_id = receipt.id
+
+                print("PASS: Execution receipt verified")
+                print("PASS: Receipt matches API result and audit")
+
+            # ----------------------------------------------
+            # 8. Duplicate approval must fail.
+            # ----------------------------------------------
+
+            duplicate_response = await client.post(
+                f"/approvals/{approval_id}/approve",
+                json={
+                    "approved_by": "duplicate-admin",
+                    "reason": "Duplicate approval attempt",
+                },
             )
 
-            assert duplicate.status_code == 409
+            assert duplicate_response.status_code == 409
 
             print("PASS: Duplicate approval blocked")
 
-        # STEP 6: Attempt direct execution again
+        # --------------------------------------------------
+        # 9. Direct execution after completion must fail.
+        # --------------------------------------------------
 
         async with SessionLocal() as db:
 
             result = await execute_tool(
                 db=db,
                 action="cancel_order",
-                order_id=str(order_id),
+                order_id=str(order_number),
                 customer_id=str(customer_id),
                 approval_id=str(approval_id),
             )
@@ -221,34 +340,94 @@ async def main():
             assert result["success"] is False
             assert result["error"] == "action_not_claimed"
 
-            print("PASS: Completed action cannot execute again")
+        print("PASS: Completed action cannot execute again")
+
+        # --------------------------------------------------
+        # 10. Verify duplicate attempts changed nothing.
+        # --------------------------------------------------
+
+        async with SessionLocal() as db:
+
+            result = await db.execute(
+                select(ExecutionReceipt).where(
+                    ExecutionReceipt.agent_action_id
+                    == action_id
+                )
+            )
+
+            receipts = result.scalars().all()
+
+            assert len(receipts) == 1
+            assert receipts[0].id == receipt_id
+
+            order = await db.get(Order, order_id)
+
+            action = await db.get(
+                AgentAction,
+                action_id,
+            )
+
+            approval = await db.get(
+                Approval,
+                approval_id,
+            )
+
+            assert order.status == "cancelled"
+            assert action.status == "completed"
+            assert approval.approved_by == approver
+
+            assert json.loads(action.result_data) == audit
+
+        print("PASS: Duplicate attempts did not modify records")
 
         print("\nALL APPROVAL WORKFLOW TESTS PASSED")
 
     finally:
 
-        # STEP 7: Clean up in foreign-key dependency order
+        # --------------------------------------------------
+        # 11. Delete only records created by this test.
+        # --------------------------------------------------
 
         try:
 
-            async with SessionLocal() as db:
+            if fixtures_created:
 
-                for model, record_id in [
-                    (Approval, approval_id),
-                    (AgentAction, action_id),
-                    (Order, order_id),
-                    (Customer, customer_id),
-                ]:
+                async with SessionLocal() as db:
 
-                    await db.execute(
-                        delete(model).where(
-                            model.id == record_id
+                    async with db.begin():
+
+                        await db.execute(
+                            delete(ExecutionReceipt).where(
+                                ExecutionReceipt.agent_action_id
+                                == action_id
+                            )
                         )
-                    )
 
-                await db.commit()
+                        await db.execute(
+                            delete(Approval).where(
+                                Approval.id == approval_id
+                            )
+                        )
 
-            print("CLEANUP: Temporary test records removed")
+                        await db.execute(
+                            delete(AgentAction).where(
+                                AgentAction.id == action_id
+                            )
+                        )
+
+                        await db.execute(
+                            delete(Order).where(
+                                Order.id == order_id
+                            )
+                        )
+
+                        await db.execute(
+                            delete(Customer).where(
+                                Customer.id == customer_id
+                            )
+                        )
+
+                print("PASS: Test records cleaned up")
 
         finally:
 
@@ -256,4 +435,5 @@ async def main():
 
 
 if __name__ == "__main__":
+
     asyncio.run(main())

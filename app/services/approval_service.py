@@ -2,7 +2,7 @@ from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import select
-
+from sqlalchemy.ext.asyncio import AsyncSession
 from app.database.models.agent_action import AgentAction
 from app.database.models.approval import Approval
 from app.database.session import SessionLocal
@@ -118,7 +118,55 @@ async def get_approval_context(
             return None
 
         return approval, agent_action
+# -------------------------------------------------------------------
+# GET LOCKED APPROVAL CONTEXT
+# -------------------------------------------------------------------
 
+async def get_locked_approval_context(
+    db: AsyncSession,
+    approval_id: UUID,
+) -> tuple[Approval, AgentAction] | None:
+    """
+    Retrieve and lock the Approval and AgentAction
+    inside the caller's database transaction.
+
+    Locking order:
+        1. Approval
+        2. AgentAction
+
+    The caller owns the transaction and is responsible
+    for committing or rolling back.
+    """
+
+    approval_result = await db.execute(
+        select(Approval)
+        .where(
+            Approval.id == approval_id
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+    approval = approval_result.scalar_one_or_none()
+
+    if approval is None:
+        return None
+
+    action_result = await db.execute(
+        select(AgentAction)
+        .where(
+            AgentAction.id == approval.agent_action_id
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+    agent_action = action_result.scalar_one_or_none()
+
+    if agent_action is None:
+        return None
+
+    return approval, agent_action
 
 # -------------------------------------------------------------------
 # GET LATEST PENDING APPROVAL FOR CONVERSATION

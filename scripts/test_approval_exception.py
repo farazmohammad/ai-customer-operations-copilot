@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 
 from app.api.routes import approvals
 from app.database.models import (
@@ -16,8 +16,10 @@ from app.database.models import (
     AgentAction,
     Approval,
 )
+from app.database.models.execution_receipt import ExecutionReceipt
 from app.database.session import SessionLocal, engine
 from app.services.tool_executor import execute_tool
+from app.services.execution_token_service import verify_execution_token
 
 
 async def main():
@@ -37,7 +39,11 @@ async def main():
 
     records_created = False
 
+    captured_token = None
+
     async def failing_execute_tool(*args, **kwargs):
+        nonlocal captured_token
+        captured_token = kwargs["execution_token"]
         raise RuntimeError(
             "Simulated tool execution exception"
         )
@@ -133,11 +139,11 @@ async def main():
             data = response.json()
 
             assert data["success"] is False, data
-            assert data["agent_action"]["status"] == "failed"
+            assert data["agent_action"]["status"] == "executing"
             assert data["tool_result"]["success"] is False
 
             print("PASS: Unexpected exception handled")
-            print("PASS: API reports failed execution")
+            print("PASS: API reports uncertain execution")
 
             print(
                 "Tool failure details:",
@@ -171,56 +177,48 @@ async def main():
 
                 print("PASS: Approval record preserved")
 
-                # Verify failed action
+                # Verify unresolved action
 
-                assert action.status == "failed"
-                assert action.completed_at is not None
+                assert action.status == "executing"
+                assert action.completed_at is None
                 assert action.result_data is not None
 
-                print("PASS: Agent action marked as failed")
+                print("PASS: Agent action remains executing")
 
                 # Verify audit metadata
 
                 audit = json.loads(action.result_data)
 
-                assert audit["execution_status"] == "failed"
+                assert audit["execution_status"] == "claimed"
                 assert audit["approval_id"] == str(approval_id)
                 assert audit["approved_by"] == approver
                 assert audit["approver_comment"] == comment
                 assert audit["original_approval_reason"] == original_reason
                 assert audit["execution_started_at"]
 
-                print("PASS: Failure audit metadata preserved")
+                print("PASS: Original claim preserved")
 
-                # Verify sanitized exception details
-
-                assert audit["tool_result"]["success"] is False
-
-                assert audit["tool_result"]["error"] == "execution_error"
-
-                assert audit["tool_result"]["message"] == (
-                  "The approved operation could not be completed."
+                # The real executor was never entered.
+                assert captured_token is not None
+                assert audit["execution_token_consumed_at"] is None
+                assert verify_execution_token(
+                    captured_token, audit["execution_token_hash"]
                 )
-
-             # Verify internal exception details are not exposed
-
-                assert (
-                "Simulated tool execution exception"
-                not in json.dumps(audit)
-                )
-
-                assert (
-                "Simulated tool execution exception"
-                 not in response.text
-                )
-
-                print("PASS: Sanitized exception details recorded")
-                print("PASS: Internal exception details not exposed")
-
-                print(
-                    "Stored failure audit:",
-                    json.dumps(audit, indent=2),
-                )
+                assert "execution_token" not in audit
+                assert "tool_result" not in audit
+                receipt = (await db.execute(
+                    select(ExecutionReceipt).where(
+                        ExecutionReceipt.agent_action_id == action_id
+                    )
+                )).scalar_one_or_none()
+                assert receipt is None
+                assert data["tool_result"]["error"] == "execution_outcome_unknown"
+                assert data["tool_result"]["execution_status"] == "unknown"
+                assert "Simulated tool execution exception" not in response.text
+                assert captured_token not in response.text
+                assert "execution_token_hash" not in response.text
+                print("PASS: Unconsumed token and original claim preserved")
+                print("PASS: No receipt and sanitized unknown outcome")
 
             # STEP 5: Prevent duplicate approval
 
@@ -246,10 +244,18 @@ async def main():
             )
 
             assert result["success"] is False
-            assert result["error"] == "action_not_claimed"
+            assert result["error"] == "execution_token_required"
 
-            print("PASS: Failed action cannot execute again")
+            print("PASS: Tokenless internal retry blocked")
 
+        async with SessionLocal() as db:
+            action = await db.get(AgentAction, action_id)
+            order = await db.get(Order, order_id)
+            assert action.status == "executing"
+            assert json.loads(action.result_data) == audit
+            assert order.status == "pending"
+
+        print("PASS: Rejected attempts preserved claim and order")
         print("\nALL APPROVAL EXCEPTION TESTS PASSED")
 
     finally:
@@ -259,6 +265,12 @@ async def main():
             if records_created:
 
                 async with SessionLocal() as db:
+
+                    await db.execute(
+                        delete(ExecutionReceipt).where(
+                            ExecutionReceipt.agent_action_id == action_id
+                        )
+                    )
 
                     for model, record_id in [
                         (Approval, approval_id),
