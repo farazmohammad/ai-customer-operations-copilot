@@ -10,6 +10,13 @@ from app.database.models import (
     Approval,
     Order,
 )
+from app.services.execution_receipt_service import (
+    get_execution_receipt,
+)
+
+from app.services.execution_receipt_validation_service import (
+    validate_cancel_order_receipt,
+)
 
 
 STALE_AFTER_MINUTES = 15
@@ -118,7 +125,17 @@ async def assess_cancel_order(
     db,
     action,
     parameters,
+    approval,
+    now,
 ):
+    """
+    Assess an interrupted cancellation using persisted
+    execution evidence.
+
+    This function is strictly read-only.
+    """
+
+    # 1. Validate the approved customer.
 
     customer_id = _parse_uuid(
         parameters.get("customer_id")
@@ -133,7 +150,13 @@ async def assess_cancel_order(
             reason="Stored customer ID is invalid.",
         )
 
-    order_reference = parameters.get("order_id")
+    # 2. Resolve the approved order reference.
+
+    order_reference = (
+        parameters.get("order_number")
+        if parameters.get("order_number") is not None
+        else parameters.get("order_id")
+    )
 
     if order_reference is None:
 
@@ -149,13 +172,22 @@ async def assess_cancel_order(
     if value.startswith("#"):
         value = value[1:].strip()
 
-    # Support customer-facing order numbers.
+    # 3. Support customer-facing order numbers.
 
     if value.isascii() and value.isdigit():
 
+        if len(value) > 10:
+
+            return _assessment(
+                action=action,
+                classification="invalid_order_reference",
+                recommendation="manual_review",
+                reason="Order number is outside the valid range.",
+            )
+
         order_number = int(value)
 
-        if not 0 < order_number <= 2147483647:
+        if not 1 <= order_number <= 2147483647:
 
             return _assessment(
                 action=action,
@@ -168,6 +200,8 @@ async def assess_cancel_order(
             Order.order_number == order_number,
             Order.customer_id == customer_id,
         )
+
+    # 4. Support UUID-based order references.
 
     else:
 
@@ -187,11 +221,15 @@ async def assess_cancel_order(
             Order.customer_id == customer_id,
         )
 
-    result = await db.execute(query)
+    # 5. Retrieve the approved customer's order.
+
+    result = await db.execute(
+        query.execution_options(
+            populate_existing=True
+        )
+    )
 
     order = result.scalar_one_or_none()
-
-    # Order does not exist or ownership does not match.
 
     if order is None:
 
@@ -205,6 +243,8 @@ async def assess_cancel_order(
             ),
         )
 
+    # 6. Collect observed business evidence.
+
     evidence = {
         "order_id": str(order.id),
         "order_number": order.order_number,
@@ -212,33 +252,55 @@ async def assess_cancel_order(
         "observed_order_status": order.status,
     }
 
-    # Cancellation is visible, but attribution is uncertain.
+    # 7. Retrieve persisted execution receipt.
 
-    if order.status == "cancelled":
+    receipt = await get_execution_receipt(
+        db=db,
+        agent_action_id=action.id,
+    )
+
+    evidence["receipt_found"] = receipt is not None
+
+    if receipt is not None:
+
+        evidence["receipt_id"] = str(receipt.id)
+
+    # 8. Validate execution evidence.
+
+    validation = validate_cancel_order_receipt(
+        action=action,
+        approval=approval,
+        order=order,
+        receipt=receipt,
+        now=now,
+    )
+
+    # 9. Invalid or missing receipt requires manual review.
+
+    if validation["valid"] is not True:
 
         return _assessment(
             action=action,
-            classification="cancellation_observed",
+            classification=validation["classification"],
             recommendation="manual_review",
-            reason=(
-                "The order is cancelled, but the available "
-                "evidence cannot prove that this specific "
-                "agent action performed the cancellation."
-            ),
+            reason=validation["reason"],
             evidence=evidence,
         )
 
-    # Cancellation is not visible in current business state.
+    # 10. Merge verified execution evidence.
+
+    evidence.update(
+        validation["evidence"]
+    )
+
+    # 11. Recommend controlled reconciliation.
+    # No database changes are performed here.
 
     return _assessment(
         action=action,
-        classification="cancellation_not_observed",
-        recommendation="manual_review",
-        reason=(
-            "The order is not currently cancelled. "
-            "The execution outcome remains unconfirmed. "
-            "Do not automatically retry."
-        ),
+        classification="receipt_verified",
+        recommendation="eligible_for_reconciliation",
+        reason=validation["reason"],
         evidence=evidence,
     )
 
@@ -438,6 +500,8 @@ async def assess_interrupted_action(
             db=db,
             action=action,
             parameters=parameters,
+            approval=approval,
+            now=now,
         )
 
     else:

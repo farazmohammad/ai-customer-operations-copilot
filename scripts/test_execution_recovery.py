@@ -266,12 +266,11 @@ async def run_scenario(
 
             # Verify cancellation evidence.
 
-            if expected_classification in {
-                "cancellation_observed",
-                "cancellation_not_observed",
-            }:
+            if expected_classification == "receipt_missing":
 
                 evidence = assessment["evidence"]
+
+                assert evidence["receipt_found"] is False
 
                 assert evidence["order_id"] == str(
                     order_id
@@ -394,20 +393,20 @@ async def main():
             expected_recommendation="leave_unchanged",
         )
 
-        # TEST 2: Cancellation observed.
+        # TEST 2: Cancelled order without receipt.
 
         await run_scenario(
             name="Stale action with cancelled order",
-            expected_classification="cancellation_observed",
+            expected_classification="receipt_missing",
             order_status="cancelled",
             age_minutes=STALE_AFTER_MINUTES + 5,
         )
 
-        # TEST 3: Cancellation not observed.
+        # TEST 3: Pending order without receipt.
 
         await run_scenario(
             name="Stale action with pending order",
-            expected_classification="cancellation_not_observed",
+            expected_classification="receipt_missing",
             order_status="pending",
         )
 
