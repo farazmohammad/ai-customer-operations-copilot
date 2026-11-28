@@ -7,6 +7,7 @@ from app.database.models.agent_action import AgentAction
 from app.database.models.approval import Approval
 from app.database.models.knowledge_document import KnowledgeDocument
 from app.database.models.knowledge_chunk import KnowledgeChunk
+from app.database.models.execution_receipt import ExecutionReceipt
 
 
 __all__ = [
@@ -19,4 +20,5 @@ __all__ = [
     "Approval",
     "KnowledgeDocument",
     "KnowledgeChunk",
+    "ExecutionReceipt",
 ]
