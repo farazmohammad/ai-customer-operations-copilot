@@ -298,7 +298,6 @@ async def approve_approval(
             approval.resolved_at = datetime.utcnow()
 
             agent_action.status = "executing"
-            agent_action.execution_started_at = datetime.utcnow()
 
             agent_action.result_data = json.dumps(
                 {

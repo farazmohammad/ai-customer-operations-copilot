@@ -44,9 +44,49 @@ def _parse_data(
         return {"value": parsed}
 
     except (json.JSONDecodeError, TypeError):
-        return {
-            "value": data
-        }
+        return {"value": data}
+
+
+def _merge_result_data(
+    existing_data: str | None,
+    new_data: dict,
+    execution_status: str,
+) -> str:
+    """
+    Preserve existing audit metadata while recording
+    the latest execution outcome.
+    """
+
+    existing = _parse_data(existing_data) or {}
+
+    merged = {
+        **existing,
+        **new_data,
+    }
+
+    protected_fields = (
+        "execution_started_at",
+        "approval_id",
+        "approved_by",
+        "approver_comment",
+        "original_approval_reason",
+    )
+
+    # Preserve trusted audit metadata.
+    # Incoming tool results cannot modify or introduce it.
+    for field in protected_fields:
+        if field in existing:
+            merged[field] = existing[field]
+        else:
+            merged.pop(field, None)
+
+    # The backend controls the final execution status.
+    merged["execution_status"] = execution_status
+
+    return json.dumps(
+        merged,
+        default=str,
+    )
 
 
 async def create_agent_action(
@@ -127,7 +167,8 @@ async def complete_agent_action(
     result_data: dict,
 ) -> AgentAction:
     """
-    Mark an agent action as completed.
+    Mark an agent action as completed while preserving
+    existing execution audit metadata.
     """
 
     async with SessionLocal() as db:
@@ -146,9 +187,13 @@ async def complete_agent_action(
             )
 
         action.status = "completed"
-        action.result_data = (
-            _serialize_data(result_data)
+
+        action.result_data = _merge_result_data(
+            existing_data=action.result_data,
+            new_data=result_data,
+            execution_status="completed",
         )
+
         action.completed_at = datetime.utcnow()
 
         await db.commit()
@@ -162,7 +207,8 @@ async def fail_agent_action(
     result_data: dict,
 ) -> AgentAction:
     """
-    Mark an agent action as failed or blocked.
+    Mark an agent action as failed or blocked while
+    preserving existing execution audit metadata.
     """
 
     async with SessionLocal() as db:
@@ -181,9 +227,13 @@ async def fail_agent_action(
             )
 
         action.status = "failed"
-        action.result_data = (
-            _serialize_data(result_data)
+
+        action.result_data = _merge_result_data(
+            existing_data=action.result_data,
+            new_data=result_data,
+            execution_status="failed",
         )
+
         action.completed_at = datetime.utcnow()
 
         await db.commit()
@@ -236,7 +286,8 @@ async def update_agent_action(
         await db.refresh(action)
 
         return action
-    
+
+
 async def get_interrupted_agent_actions(
     limit: int = 50,
 ) -> list[AgentAction]:
@@ -246,16 +297,23 @@ async def get_interrupted_agent_actions(
     This function only reads records. It does not retry tools
     or change business data.
     """
+
     if limit < 1 or limit > 100:
-        raise ValueError("limit must be between 1 and 100.")
+        raise ValueError(
+            "limit must be between 1 and 100."
+        )
 
     async with SessionLocal() as db:
+
         result = await db.execute(
             select(AgentAction)
-            .where(AgentAction.status == "executing")
-            .order_by(AgentAction.created_at.asc())
+            .where(
+                AgentAction.status == "executing"
+            )
+            .order_by(
+                AgentAction.created_at.asc()
+            )
             .limit(limit)
         )
 
         return list(result.scalars().all())
-    
