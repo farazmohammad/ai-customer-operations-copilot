@@ -1,4 +1,10 @@
 import asyncio
+
+from scripts.admin_test_helper import (
+    create_test_admin,
+    admin_headers,
+    cleanup_test_admins,
+)
 import json
 
 from decimal import Decimal
@@ -34,7 +40,7 @@ async def main():
     )
 
     original_reason = "Order cancellation requires approval"
-    approver = "exception_test_admin"
+    approver = None
     comment = "Approved for exception testing"
 
     records_created = False
@@ -49,6 +55,8 @@ async def main():
         )
 
     try:
+
+        approver = await create_test_admin()
 
         # STEP 1: Create isolated test records
 
@@ -113,7 +121,7 @@ async def main():
         endpoint = f"/approvals/{approval_id}/approve"
 
         payload = {
-            "approved_by": approver,
+
             "reason": comment,
         }
 
@@ -122,6 +130,7 @@ async def main():
         async with AsyncClient(
             transport=transport,
             base_url="http://test",
+            headers=admin_headers(approver),
         ) as client:
 
             with patch.object(
@@ -295,7 +304,11 @@ async def main():
 
         finally:
 
-            await engine.dispose()
+            try:
+                await cleanup_test_admins([approver])
+                print("PASS: Temporary administrator accounts cleaned up")
+            finally:
+                await engine.dispose()
 
 
 if __name__ == "__main__":

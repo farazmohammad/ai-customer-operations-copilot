@@ -1,4 +1,10 @@
 import asyncio
+
+from scripts.admin_test_helper import (
+    create_test_admin,
+    admin_headers,
+    cleanup_test_admins,
+)
 import json
 
 from decimal import Decimal
@@ -34,11 +40,13 @@ async def main():
 
     original_reason = "Cancellation requires approval"
     rejection_comment = "Cancellation request rejected"
-    rejected_by = "regression-test-admin"
+    rejected_by = None
 
     fixtures_created = False
 
     try:
+
+        rejected_by = await create_test_admin()
 
         # 1. Create isolated test records.
 
@@ -142,6 +150,7 @@ async def main():
         async with AsyncClient(
             transport=transport,
             base_url="http://test",
+            headers=admin_headers(rejected_by),
         ) as client:
 
             # 5. Reject the pending approval.
@@ -155,7 +164,7 @@ async def main():
                 response = await client.post(
                     f"/approvals/{approval_id}/reject",
                     json={
-                        "rejected_by": rejected_by,
+
                         "reason": rejection_comment,
                     },
                 )
@@ -176,7 +185,7 @@ async def main():
             response = await client.post(
                 f"/approvals/{approval_id}/approve",
                 json={
-                    "approved_by": "another-admin",
+
                     "reason": "Attempt to approve rejected action",
                 },
             )
@@ -315,7 +324,11 @@ async def main():
 
         finally:
 
-            await engine.dispose()
+            try:
+                await cleanup_test_admins([rejected_by])
+                print("PASS: Temporary administrator accounts cleaned up")
+            finally:
+                await engine.dispose()
 
 
 if __name__ == "__main__":

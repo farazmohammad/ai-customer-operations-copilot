@@ -62,3 +62,26 @@ async def get_customer_orders(
     )
 
     return list(result.scalars().all())
+
+
+async def get_order_for_customer(
+    db: AsyncSession,
+    order_id: UUID,
+    customer_id: UUID,
+) -> Order | None:
+    """
+    Retrieve an order only when it belongs to
+    the supplied trusted customer identity.
+    """
+
+    if not isinstance(customer_id, UUID):
+        raise ValueError("Invalid customer identity.")
+
+    result = await db.execute(
+        select(Order).where(
+            Order.id == order_id,
+            Order.customer_id == customer_id,
+        )
+    )
+
+    return result.scalar_one_or_none()

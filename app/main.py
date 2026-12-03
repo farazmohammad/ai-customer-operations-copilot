@@ -9,6 +9,7 @@ from app.api.routes.health import router as health_router
 from app.api.routes.orders import router as orders_router
 from app.api.routes.safety import router as safety_router
 from app.api.routes.tickets import router as tickets_router
+from app.api.routes.auth import router as auth_router
 
 from app.core.config import settings
 
@@ -30,3 +31,4 @@ app.include_router(agent_actions_router)
 app.include_router(approvals_router)
 app.include_router(safety_router)
 app.include_router(chat_router)
+app.include_router(auth_router)

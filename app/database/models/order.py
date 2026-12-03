@@ -8,6 +8,7 @@ from sqlalchemy import (
     Integer,
     Numeric,
     String,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -25,7 +26,10 @@ class Order(Base):
     order_number: Mapped[int] = mapped_column(
         Integer,
         unique=True,
-        nullable=False
+        nullable=False,
+        server_default=text(
+            "nextval('orders_order_number_seq'::regclass)"
+        ),
     )
 
     customer_id: Mapped[UUID] = mapped_column(

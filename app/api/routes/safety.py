@@ -1,4 +1,6 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Response
+
+from app.api.auth_dependencies.permissions import AdminUser
 
 from app.schemas.safety import (
     SafetyCheckRequest,
@@ -19,7 +21,11 @@ router = APIRouter(
 )
 async def check_action_safety(
     request: SafetyCheckRequest,
+    current_user: AdminUser,
+    response: Response,
 ):
+    response.headers["Cache-Control"] = "no-store"
+
     result = evaluate_action(
         request.action_type
     )

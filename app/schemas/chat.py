@@ -1,6 +1,8 @@
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
 
 
 # -------------------------------------------------------------------
@@ -8,15 +10,20 @@ from pydantic import BaseModel, Field
 # -------------------------------------------------------------------
 
 class ChatRequest(BaseModel):
+
+    model_config = ConfigDict(
+        extra="forbid",
+        str_strip_whitespace=True,
+    )
+
     message: str = Field(
         min_length=1,
+        max_length=10000,
     )
 
     conversation_id: UUID | None = None
 
-    customer_id: UUID | None = None
-
-    channel: str = "chat"
+    channel: Literal["chat"] = "chat"
 
 
 # -------------------------------------------------------------------

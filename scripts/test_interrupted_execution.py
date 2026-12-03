@@ -1,4 +1,10 @@
 import asyncio
+
+from scripts.admin_test_helper import (
+    create_test_admin,
+    admin_headers,
+    cleanup_test_admins,
+)
 import json
 
 from decimal import Decimal
@@ -32,7 +38,7 @@ async def main():
 
     order_number = 100000000 + uuid4().int % 900000000
 
-    approver = "interruption-test-admin"
+    approver = None
 
     original_reason = "Cancellation requires approval."
     approver_comment = "Audit finalization interruption test"
@@ -155,6 +161,8 @@ async def main():
 
     try:
 
+        approver = await create_test_admin()
+
         # --------------------------------------------------
         # 1. Create isolated test records.
         # --------------------------------------------------
@@ -231,6 +239,7 @@ async def main():
         async with AsyncClient(
             transport=transport,
             base_url="http://test",
+            headers=admin_headers(approver),
         ) as client:
 
             # ----------------------------------------------
@@ -246,7 +255,7 @@ async def main():
                 response = await client.post(
                     f"/approvals/{approval_id}/approve",
                     json={
-                        "approved_by": approver,
+
                         "reason": approver_comment,
                     },
                 )
@@ -407,7 +416,7 @@ async def main():
             duplicate = await client.post(
                 f"/approvals/{approval_id}/approve",
                 json={
-                    "approved_by": "duplicate-admin",
+
                     "reason": "Duplicate approval attempt",
                 },
             )
@@ -496,7 +505,11 @@ async def main():
 
         finally:
 
-            await engine.dispose()
+            try:
+                await cleanup_test_admins([approver])
+                print("PASS: Temporary administrator accounts cleaned up")
+            finally:
+                await engine.dispose()
 
 
 if __name__ == "__main__":

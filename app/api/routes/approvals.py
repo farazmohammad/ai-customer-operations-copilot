@@ -6,6 +6,7 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException, status
 from sqlalchemy import select
 
+from app.api.auth_dependencies.permissions import AdminUser
 from app.core.security import ActionDecision
 from app.database.models.agent_action import AgentAction
 from app.database.models.approval import Approval
@@ -207,6 +208,7 @@ async def _finalize_execution(
     response_model=list[ApprovalResponse],
 )
 async def list_pending_approvals(
+    current_user: AdminUser,
     limit: int = 20,
 ):
     if limit < 1 or limit > 100:
@@ -228,6 +230,7 @@ async def list_pending_approvals(
 )
 async def get_approval_by_id(
     approval_id: UUID,
+    current_user: AdminUser,
 ):
     approval = await get_approval(approval_id)
 
@@ -248,6 +251,7 @@ async def get_approval_by_id(
 async def approve_approval(
     approval_id: UUID,
     request: ApprovalActionRequest,
+    current_user: AdminUser,
 ):
     """
     Atomically claim and authorize a pending action, then
@@ -405,7 +409,7 @@ async def approve_approval(
 
             # Mark the human authorization.
             approval.status = "approved"
-            approval.approved_by = request.approved_by
+            approval.approved_by = str(current_user.id)
             approval.resolved_at = datetime.utcnow()
 
             execution_token = generate_execution_token()
@@ -418,7 +422,7 @@ async def approve_approval(
                     "execution_token_consumed_at": None,
                     "execution_started_at": datetime.utcnow().isoformat() + "Z",
                     "approval_id": str(approval.id),
-                    "approved_by": request.approved_by,
+                    "approved_by": str(current_user.id),
                     "approver_comment": request.reason,
                     "original_approval_reason": original_reason,
                 },
@@ -512,6 +516,7 @@ async def approve_approval(
 async def reject_approval(
     approval_id: UUID,
     request: ApprovalRejectRequest,
+    current_user: AdminUser,
 ):
     """
     Atomically reject a pending approval and its AgentAction.
@@ -577,7 +582,7 @@ async def reject_approval(
 
             # Compatibility with the existing schema, which has
             # approved_by but does not have a rejected_by field.
-            approval.approved_by = request.rejected_by
+            approval.approved_by = str(current_user.id)
             approval.resolved_at = datetime.utcnow()
 
             agent_action.status = "rejected"
@@ -586,7 +591,7 @@ async def reject_approval(
             agent_action.result_data = json.dumps(
                 {
                     "execution_status": "rejected",
-                    "rejected_by": request.rejected_by,
+                    "rejected_by": str(current_user.id),
                     "rejection_comment": request.reason,
                     "original_approval_reason": approval.reason,
                 },

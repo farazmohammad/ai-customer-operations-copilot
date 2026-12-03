@@ -8,6 +8,7 @@ from app.database.models.approval import Approval
 from app.database.models.knowledge_document import KnowledgeDocument
 from app.database.models.knowledge_chunk import KnowledgeChunk
 from app.database.models.execution_receipt import ExecutionReceipt
+from app.database.models.user import User
 
 
 __all__ = [
@@ -21,4 +22,5 @@ __all__ = [
     "KnowledgeDocument",
     "KnowledgeChunk",
     "ExecutionReceipt",
+    "User",
 ]

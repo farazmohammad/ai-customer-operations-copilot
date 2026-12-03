@@ -1,15 +1,22 @@
 from datetime import datetime
 from uuid import UUID
+from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 
 class ConversationCreate(BaseModel):
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+
     customer_id: UUID
-    channel: str = "chat"
+    channel: Literal["chat"] = "chat"
 
 
 class ConversationResponse(BaseModel):
+
     id: UUID
     customer_id: UUID
     status: str
@@ -17,6 +24,6 @@ class ConversationResponse(BaseModel):
     started_at: datetime
     ended_at: datetime | None
 
-    model_config = {
-        "from_attributes": True,
-    }
+    model_config = ConfigDict(
+        from_attributes=True,
+    )

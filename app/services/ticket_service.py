@@ -27,14 +27,15 @@ async def create_ticket(
     if ticket_data.conversation_id is not None:
         conversation_result = await db.execute(
             select(Conversation).where(
-                Conversation.id == ticket_data.conversation_id
+                Conversation.id == ticket_data.conversation_id,
+                Conversation.customer_id == ticket_data.customer_id,
             )
         )
 
         conversation = conversation_result.scalar_one_or_none()
 
         if conversation is None:
-            raise ValueError("Conversation not found")
+            raise ValueError("Conversation not found for customer")
 
     ticket = Ticket(
         customer_id=ticket_data.customer_id,
@@ -80,3 +81,23 @@ async def get_customer_tickets(
     )
 
     return list(result.scalars().all())
+
+
+async def get_ticket_for_customer(
+    db: AsyncSession,
+    ticket_id: UUID,
+    customer_id: UUID,
+) -> Ticket | None:
+
+    if not isinstance(customer_id, UUID):
+
+        raise ValueError("Invalid customer identity.")
+
+    result = await db.execute(
+        select(Ticket).where(
+            Ticket.id == ticket_id,
+            Ticket.customer_id == customer_id,
+        )
+    )
+
+    return result.scalar_one_or_none()

@@ -5,6 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class ApprovalResponse(BaseModel):
+
     id: UUID
     agent_action_id: UUID
     status: str
@@ -13,14 +14,31 @@ class ApprovalResponse(BaseModel):
     created_at: datetime
     resolved_at: datetime | None = None
 
-    model_config = ConfigDict(from_attributes=True)
+    model_config = ConfigDict(
+        from_attributes=True,
+    )
 
 
 class ApprovalActionRequest(BaseModel):
-    approved_by: str = Field(min_length=1, max_length=255)
-    reason: str | None = None
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+
+    reason: str | None = Field(
+        default=None,
+        max_length=2000,
+    )
 
 
 class ApprovalRejectRequest(BaseModel):
-    rejected_by: str = Field(min_length=1, max_length=255)
-    reason: str = Field(min_length=1)
+
+    model_config = ConfigDict(
+        extra="forbid",
+        str_strip_whitespace=True,
+    )
+
+    reason: str = Field(
+        min_length=1,
+        max_length=2000,
+    )

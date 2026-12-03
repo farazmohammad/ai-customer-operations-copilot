@@ -1,4 +1,10 @@
 import asyncio
+
+from scripts.admin_test_helper import (
+    create_test_admin,
+    admin_headers,
+    cleanup_test_admins,
+)
 import json
 
 from decimal import Decimal
@@ -34,6 +40,8 @@ async def main():
     original_reason = "Concurrent approval test"
 
     records_created = False
+    admin_a = None
+    admin_b = None
     execution_count = 0
 
     original_execute_tool = approvals.execute_tool
@@ -50,6 +58,10 @@ async def main():
         return await original_execute_tool(*args, **kwargs)
 
     try:
+
+        admin_a = await create_test_admin()
+        admin_b = await create_test_admin()
+        assert admin_a != admin_b
 
         # STEP 1: Create isolated test records
 
@@ -112,12 +124,12 @@ async def main():
         endpoint = f"/approvals/{approval_id}/approve"
 
         payload_a = {
-            "approved_by": "admin_a",
+
             "reason": "Approved by administrator A",
         }
 
         payload_b = {
-            "approved_by": "admin_b",
+
             "reason": "Approved by administrator B",
         }
 
@@ -135,8 +147,16 @@ async def main():
             ) as client:
 
                 response_a, response_b = await asyncio.gather(
-                    client.post(endpoint, json=payload_a),
-                    client.post(endpoint, json=payload_b),
+                    client.post(
+                        endpoint,
+                        json=payload_a,
+                        headers=admin_headers(admin_a),
+                    ),
+                    client.post(
+                        endpoint,
+                        json=payload_b,
+                        headers=admin_headers(admin_b),
+                    ),
                 )
 
         print("Administrator A:", response_a.status_code)
@@ -160,14 +180,16 @@ async def main():
 
         if response_a.status_code == 200:
             winner = payload_a
+            winning_admin = admin_a
             successful_response = response_a
         else:
             winner = payload_b
+            winning_admin = admin_b
             successful_response = response_b
 
         assert successful_response.json()["success"] is True
 
-        print("Winning administrator:", winner["approved_by"])
+        print("Winning administrator:", winning_admin)
 
         # STEP 6: Verify tool execution count
 
@@ -194,7 +216,7 @@ async def main():
             print("PASS: Order cancelled successfully")
 
             assert approval.status == "approved"
-            assert approval.approved_by == winner["approved_by"]
+            assert approval.approved_by == winning_admin
             assert approval.reason == original_reason
             assert approval.resolved_at is not None
 
@@ -207,7 +229,7 @@ async def main():
 
             assert audit["execution_status"] == "completed"
             assert audit["approval_id"] == str(approval_id)
-            assert audit["approved_by"] == winner["approved_by"]
+            assert audit["approved_by"] == winning_admin
             assert audit["approver_comment"] == winner["reason"]
             assert audit["original_approval_reason"] == original_reason
             assert audit["execution_started_at"]
@@ -265,7 +287,11 @@ async def main():
 
         finally:
 
-            await engine.dispose()
+            try:
+                await cleanup_test_admins([admin_a, admin_b])
+                print("PASS: Temporary administrator accounts cleaned up")
+            finally:
+                await engine.dispose()
 
 
 if __name__ == "__main__":

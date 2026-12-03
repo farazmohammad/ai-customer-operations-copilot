@@ -3,10 +3,6 @@ from uuid import UUID
 
 from app.services.agent_graph import copilot_graph
 
-from app.services.approval_service import (
-    get_latest_pending_approval_for_conversation,
-)
-
 from app.services.context_service import (
     build_customer_context,
 )
@@ -93,6 +89,12 @@ async def handle_customer_message(
     # 1. Validate message
     # ---------------------------------------------------------------
 
+    if not isinstance(customer_id, UUID):
+
+        raise PermissionError(
+            "Trusted customer identity is required."
+        )
+
     message = message.strip()
 
     if not message:
@@ -108,17 +110,6 @@ async def handle_customer_message(
     # ---------------------------------------------------------------
 
     if conversation_id is None:
-
-        if customer_id is None:
-
-            return {
-                "success": False,
-                "route": "invalid_request",
-                "response": (
-                    "A customer ID is required to start "
-                    "a new conversation."
-                ),
-            }
 
         conversation = await create_conversation(
             customer_id=customer_id,
@@ -151,10 +142,7 @@ async def handle_customer_message(
         # Verify ownership
         # -----------------------------------------------------------
 
-        if (
-            customer_id is not None
-            and customer_id != resolved_customer_id
-        ):
+        if customer_id != resolved_customer_id:
 
             raise PermissionError(
                 "Customer does not own this conversation."
@@ -164,13 +152,31 @@ async def handle_customer_message(
     # 3. Load existing context
     # ---------------------------------------------------------------
 
+    if resolved_customer_id != customer_id:
+
+        raise PermissionError(
+            "Conversation ownership mismatch."
+        )
+
     customer_context = await build_customer_context(
         conversation_id=conversation_id,
         history_limit=8,
         order_limit=5,
         ticket_limit=5,
         action_limit=5,
+        expected_customer_id=customer_id,
     )
+
+    if (
+        customer_context["customer"]["id"]
+        != str(customer_id)
+        or customer_context["conversation"]["id"]
+        != str(conversation_id)
+    ):
+
+        raise PermissionError(
+            "Customer context ownership mismatch."
+        )
 
     conversation_history = [
         {
@@ -224,205 +230,41 @@ async def handle_customer_message(
     )
 
     # ---------------------------------------------------------------
-    # 7. Read approval information from GRAPH RESULT FIRST
+    # Validate approval information for the current invocation
     # ---------------------------------------------------------------
 
-    """
-    New persistent approval architecture:
+    approval_id = result.get("approval_id")
+    agent_action_id = result.get("agent_action_id")
+    approval_required = result.get("approval_required", False)
+    route = result.get("route")
 
-        safety_review_node()
-                ↓
-        create_agent_action()
-                ↓
-        create_approval()
-                ↓
-        graph state
-                ↓
-        copilot_graph.ainvoke()
-                ↓
-        result
-
-    Therefore result is the first place we should look.
-    """
-
-    approval_id = result.get(
-        "approval_id"
-    )
-
-    agent_action_id = result.get(
-        "agent_action_id"
-    )
-
-    approval_required = bool(
-        result.get(
-            "approval_required",
-            False,
-        )
-    )
-
-    route = result.get(
-        "route"
-    )
-
-    approval_route = (
-        route == "human_approval"
-    )
-
-    # If the graph explicitly says human approval is needed,
-    # keep that state even before fallback lookup.
-    if approval_route:
-        approval_required = True
-
-    # ---------------------------------------------------------------
-    # 8. Determine whether approval is required
-    # ---------------------------------------------------------------
-
-    if (
-        approval_required
-        or approval_route
-        or approval_id
-        or agent_action_id
-    ):
-
-        # -----------------------------------------------------------
-        # Determine action
-        # -----------------------------------------------------------
-
-        action = result.get(
-            "action"
-        )
-
-        # -----------------------------------------------------------
-        # Determine order ID
-        # -----------------------------------------------------------
-
-        order_id = result.get(
-            "order_id"
-        )
-
-        if not order_id:
-            order_id = extract_order_uuid(
-                message
-            )
-
-        # -----------------------------------------------------------
-        # Determine order number
-        # -----------------------------------------------------------
-
-        order_number = result.get(
-            "order_number"
-        )
-
-        # -----------------------------------------------------------
-        # IMPORTANT:
-        #
-        # The graph-generated IDs are authoritative.
-        # Only query PostgreSQL if they are missing.
-        # -----------------------------------------------------------
+    if route == "human_approval":
 
         if (
-            approval_id is None
-            or agent_action_id is None
+            approval_required is not True
+            or not approval_id
+            or not agent_action_id
         ):
 
-            print(
-                "\n=============================="
+            raise RuntimeError(
+                "Incomplete current-turn approval metadata."
             )
 
-            print(
-                "DEBUG: GRAPH DID NOT RETURN "
-                "COMPLETE APPROVAL IDS"
-            )
+        try:
 
-            print(
-                "GRAPH APPROVAL ID:",
-                approval_id,
-            )
+            approval_uuid = UUID(str(approval_id))
+            action_uuid = UUID(str(agent_action_id))
 
-            print(
-                "GRAPH AGENT ACTION ID:",
-                agent_action_id,
-            )
+        except (ValueError, TypeError, AttributeError):
 
-            print(
-                "GRAPH ACTION:",
-                action,
-            )
-
-            print(
-                "==============================\n"
-            )
-
-            # -------------------------------------------------------
-            # 8A. Try lookup with action filter
-            # -------------------------------------------------------
-
-            approval_context = (
-                await get_latest_pending_approval_for_conversation(
-                    conversation_id=conversation_id,
-                    action_type=action,
-                )
-            )
-
-            # -------------------------------------------------------
-            # 8B. Fallback lookup without action filter
-            # -------------------------------------------------------
-
-            if approval_context is None:
-
-                approval_context = (
-                    await get_latest_pending_approval_for_conversation(
-                        conversation_id=conversation_id,
-                    )
-                )
-
-            # -------------------------------------------------------
-            # 8C. Populate missing identifiers
-            # -------------------------------------------------------
-
-            if approval_context is not None:
-
-                approval, agent_action = (
-                    approval_context
-                )
-
-                if approval_id is None:
-                    approval_id = approval.id
-
-                if agent_action_id is None:
-                    agent_action_id = agent_action.id
-
-                if not action:
-                    action = (
-                        agent_action.action_type
-                    )
-
-                print(
-                    "DEBUG FALLBACK APPROVAL ID:",
-                    approval_id,
-                )
-
-                print(
-                    "DEBUG FALLBACK AGENT ACTION ID:",
-                    agent_action_id,
-                )
-
-        # -----------------------------------------------------------
-        # 9. Customer-facing response
-        # -----------------------------------------------------------
+            raise RuntimeError(
+                "Invalid approval metadata."
+            ) from None
 
         response = (
-            result.get(
-                "response"
-            )
-            or
-            "Your request requires human approval "
-            "before it can be completed."
+            result.get("response")
+            or "Your request requires human approval."
         )
-
-        # -----------------------------------------------------------
-        # Save assistant approval message
-        # -----------------------------------------------------------
 
         await save_message(
             conversation_id=conversation_id,
@@ -430,54 +272,27 @@ async def handle_customer_message(
             content=response,
         )
 
-        # -----------------------------------------------------------
-        # 10. Final approval response
-        # -----------------------------------------------------------
-
         return {
             "success": False,
-
-            "conversation_id": str(
-                conversation_id
-            ),
-
-            "customer_id": str(
-                resolved_customer_id
-            ),
-
+            "conversation_id": str(conversation_id),
+            "customer_id": str(customer_id),
             "route": "human_approval",
-
-            "intent": result.get(
-                "intent"
-            ),
-
-            "action": action,
-
-            "order_id": order_id,
-
-            "order_number": order_number,
-
+            "intent": result.get("intent"),
+            "action": result.get("action"),
+            "order_id": result.get("order_id"),
+            "order_number": result.get("order_number"),
             "response": response,
-
             "tool_result": None,
-
-            "approval_required": (
-                approval_required
-                or approval_id is not None
-            ),
-
-            "approval_id": (
-                str(approval_id)
-                if approval_id is not None
-                else None
-            ),
-
-            "agent_action_id": (
-                str(agent_action_id)
-                if agent_action_id is not None
-                else None
-            ),
+            "approval_required": True,
+            "approval_id": str(approval_uuid),
+            "agent_action_id": str(action_uuid),
         }
+
+    if approval_required or approval_id or agent_action_id:
+
+        raise RuntimeError(
+            "Unexpected approval metadata outside approval route."
+        )
 
     # ---------------------------------------------------------------
     # 11. Normal workflow response

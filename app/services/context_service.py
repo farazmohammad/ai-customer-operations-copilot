@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import json
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, or_
 
 from app.database.models.agent_action import AgentAction
 from app.database.models.conversation import Conversation
@@ -14,22 +13,6 @@ from app.database.models.ticket import Ticket
 from app.database.session import SessionLocal
 
 
-def _safe_parse_data(
-    value: str | None,
-) -> dict | str | None:
-    """
-    Try to parse JSON stored in AgentAction input/result fields.
-
-    If the stored value is not valid JSON, keep the original string.
-    """
-
-    if value is None:
-        return None
-
-    try:
-        return json.loads(value)
-    except (json.JSONDecodeError, TypeError):
-        return value
 
 
 async def build_customer_context(
@@ -38,6 +21,8 @@ async def build_customer_context(
     order_limit: int = 5,
     ticket_limit: int = 5,
     action_limit: int = 5,
+    *,
+    expected_customer_id: UUID | None = None,
 ) -> dict:
     """
     Build structured business context for a conversation.
@@ -58,11 +43,24 @@ async def build_customer_context(
         # 1. Load conversation
         # ---------------------------------------------------------
 
-        conversation_result = await db.execute(
-            select(Conversation).where(
-                Conversation.id == conversation_id
-            )
+        statement = select(Conversation).where(
+            Conversation.id == conversation_id
         )
+
+        if expected_customer_id is not None:
+
+            if not isinstance(expected_customer_id, UUID):
+
+                raise PermissionError(
+                    "Invalid customer identity."
+                )
+
+            statement = statement.where(
+                Conversation.customer_id
+                == expected_customer_id
+            )
+
+        conversation_result = await db.execute(statement)
 
         conversation = (
             conversation_result.scalar_one_or_none()
@@ -105,10 +103,12 @@ async def build_customer_context(
                 Message.created_at,
             )
             .where(
-                Message.conversation_id == conversation_id
+                Message.conversation_id == conversation_id,
+                Message.role.in_(("user", "assistant")),
             )
             .order_by(
-                Message.created_at.desc()
+                Message.created_at.desc(),
+                Message.id.desc(),
             )
             .limit(history_limit)
         )
@@ -145,7 +145,16 @@ async def build_customer_context(
         ticket_result = await db.execute(
             select(Ticket)
             .where(
-                Ticket.customer_id == customer_id
+                Ticket.customer_id == customer_id,
+                or_(
+                    Ticket.conversation_id.is_(None),
+                    Ticket.conversation_id.in_(
+                        select(Conversation.id).where(
+                            Conversation.customer_id
+                            == customer_id
+                        )
+                    ),
+                ),
             )
             .order_by(
                 Ticket.updated_at.desc()
@@ -185,8 +194,6 @@ async def build_customer_context(
         "customer": {
             "id": str(customer.id),
             "name": customer.name,
-            "email": customer.email,
-            "phone": customer.phone,
         },
 
         "conversation": {
@@ -216,6 +223,7 @@ async def build_customer_context(
         "recent_orders": [
             {
                 "id": str(order.id),
+                "order_number": order.order_number,
                 "product_name": order.product_name,
                 "amount": str(order.amount),
                 "status": order.status,
@@ -265,12 +273,6 @@ async def build_customer_context(
                 "action_type": action.action_type,
                 "risk_level": action.risk_level,
                 "status": action.status,
-                "input_data": _safe_parse_data(
-                    action.input_data
-                ),
-                "result_data": _safe_parse_data(
-                    action.result_data
-                ),
                 "created_at": (
                     action.created_at.isoformat()
                     if action.created_at

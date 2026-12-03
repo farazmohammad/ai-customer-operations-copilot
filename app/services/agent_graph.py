@@ -2,15 +2,15 @@ import re
 from typing import TypedDict
 from uuid import UUID
 
-from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 
 from app.core.security import ActionDecision
 from app.database.session import SessionLocal
 from app.schemas.agent import AgentAnalysis
 
-from app.services.agent_action_service import create_agent_action
-from app.services.approval_service import create_approval
+from app.services.approval_creation_service import (
+    create_pending_order_approval,
+)
 
 from app.services.intent_service import analyze_customer_message
 from app.services.response_service import (
@@ -24,6 +24,16 @@ from app.services.router_service import (
 )
 from app.services.safety_service import evaluate_action
 from app.services.tool_executor import execute_tool
+from app.services.tool_registry import get_tool
+from app.services.tool_input_security import (
+    normalize_order_number,
+    normalize_uuid,
+    owns_conversation,
+    resolve_owned_order,
+    public_tool_result,
+    inspect_order_references,
+    resolve_history_reference,
+)
 
 
 # -------------------------------------------------------------------
@@ -129,22 +139,17 @@ def extract_uuid_from_message(
 def extract_order_number_from_message(
     message: str,
 ) -> int | None:
-    """
-    Deterministic fallback for customer-facing order numbers.
-
-    Examples:
-        order 1001
-        order number 1001
-        #1001
-    """
 
     patterns = [
-        r"\border\s+number\s*#?\s*(\d+)\b",
-        r"\border\s*#\s*(\d+)\b",
-        r"\border\s+(\d+)\b",
+        r"\border\s+number\s*#?\s*([0-9]+)\b",
+        r"\border\s*#\s*([0-9]+)\b",
+        r"\border\s+([0-9]+)\b",
+        r"\bORD[- ]?([0-9]+)\b",
+        r"#([0-9]+)\b",
     ]
 
     for pattern in patterns:
+
         match = re.search(
             pattern,
             message,
@@ -152,7 +157,10 @@ def extract_order_number_from_message(
         )
 
         if match:
-            return int(match.group(1))
+
+            return normalize_order_number(
+                match.group(1)
+            )
 
     return None
 
@@ -341,254 +349,260 @@ async def knowledge_node(
 async def action_node(
     state: CopilotState,
 ) -> dict:
-    """
-    Determine the business action.
 
-    Responsibilities:
+    def reject(message, route="fallback"):
 
-    1. Determine action.
-    2. Resolve order identifiers.
-    3. Validate required parameters.
-    4. Evaluate safety.
-    5. Route high-risk actions to safety_review_node.
-    6. Execute low-risk actions through execute_tool().
-
-    IMPORTANT:
-
-    This node does NOT create Approval records.
-
-    Persistent approval creation belongs to
-    safety_review_node.
-    """
+        return {
+            "success": False,
+            "route": route,
+            "action": None,
+            "order_id": None,
+            "order_number": None,
+            "approval_required": False,
+            "approval_id": None,
+            "agent_action_id": None,
+            "tool_result": {},
+            "response": message,
+        }
 
     analysis = state["analysis"]
 
-    # ---------------------------------------------------------------
-    # 1. Determine application action
-    # ---------------------------------------------------------------
+    action = determine_action(analysis)
 
-    action = determine_action(
-        analysis
+    if (
+        action not in {
+            "get_order_status",
+            "cancel_order",
+        }
+        or get_tool(action) is None
+    ):
+
+        return reject(
+            "That operation is not currently supported."
+        )
+
+    customer_id = normalize_uuid(
+        state.get("customer_id")
     )
 
-    if action is None:
-        return {
-            "success": False,
-            "action": None,
-            "route": "fallback",
-            "response": (
-                "I understand your request, but that operation "
-                "is not currently supported."
-            ),
-        }
+    conversation_id = normalize_uuid(
+        state.get("conversation_id")
+    )
 
-    # ---------------------------------------------------------------
-    # 2. Resolve order identifiers from LLM analysis
-    # ---------------------------------------------------------------
+    if customer_id is None or conversation_id is None:
+
+        return reject(
+            "Verified customer information is required."
+        )
+
+    safety = evaluate_action(action)
+
+    if safety.decision not in {
+        ActionDecision.ALLOW,
+        ActionDecision.REQUIRE_APPROVAL,
+    }:
+
+        return reject(
+            "The requested operation is not permitted."
+        )
 
     order_number = analysis.entities.order_number
     order_id = analysis.entities.order_id
 
-    # ---------------------------------------------------------------
-    # 3. Deterministic fallbacks
-    # ---------------------------------------------------------------
+    references = inspect_order_references(
+        state["message"]
+    )
 
-    if order_number is None:
-        order_number = extract_order_number_from_message(
-            state["message"]
+    if not references["valid"]:
+
+        return reject(
+            "Please provide one valid order reference.",
+            "clarification",
         )
 
-    if not order_id:
-        order_id = extract_uuid_from_message(
-            state["message"]
+    explicit_number = references["order_number"]
+
+    explicit_id = references["order_id"]
+
+    # Cancellation references inferred from history
+    # must match a recognized recent user reference.
+
+    if (
+        action == "cancel_order"
+        and explicit_number is None
+        and explicit_id is None
+        and state.get("conversation_history")
+    ):
+
+        previous = resolve_history_reference(
+            state["conversation_history"]
         )
 
-    # ---------------------------------------------------------------
-    # 4. Determine usable business reference
-    # ---------------------------------------------------------------
+        if previous is None:
+
+            return reject(
+                "Please provide your order number.",
+                "clarification",
+            )
+
+        explicit_number = previous["order_number"]
+
+        explicit_id = previous["order_id"]
 
     if order_number is not None:
-        order_reference = str(order_number)
-    else:
-        order_reference = order_id
 
-    # ---------------------------------------------------------------
-    # DEBUG
-    # ---------------------------------------------------------------
+        order_number = normalize_order_number(
+            order_number
+        )
 
-    print(
-        "DEBUG MESSAGE:",
-        state["message"],
-    )
+        if order_number is None:
 
-    print(
-        "DEBUG ORDER NUMBER:",
-        order_number,
-    )
+            return reject(
+                "Please provide a valid order number.",
+                "clarification",
+            )
 
-    print(
-        "DEBUG ORDER UUID:",
-        order_id,
-    )
+    if order_id is not None:
 
-    print(
-        "DEBUG ORDER REFERENCE:",
-        order_reference,
-    )
+        order_id = normalize_uuid(order_id)
 
-    # ---------------------------------------------------------------
-    # 5. Get verified customer ID
-    # ---------------------------------------------------------------
+        if order_id is None:
 
-    customer_id = state.get(
-        "customer_id"
-    )
+            return reject(
+                "Please provide a valid order reference.",
+                "clarification",
+            )
 
-    if not customer_id:
-        return {
-            "success": False,
-            "action": action,
-            "order_id": order_id,
-            "order_number": order_number,
-            "route": "clarification",
-            "response": (
-                "I need verified customer information before "
-                "I can continue with this request."
-            ),
-        }
+    if explicit_number is not None:
 
-    # ---------------------------------------------------------------
-    # 6. Validate order-related actions
-    # ---------------------------------------------------------------
+        if (
+            order_number is not None
+            and order_number != explicit_number
+        ):
 
-    order_actions = {
-        "get_order_status",
-        "cancel_order",
-        "update_order",
-        "return_order",
-        "issue_refund",
-    }
+            return reject(
+                "Please clarify which order you mean.",
+                "clarification",
+            )
 
-    if (
-        action in order_actions
-        and not order_reference
-    ):
-        return {
-            "success": False,
-            "action": action,
-            "order_id": order_id,
-            "order_number": order_number,
-            "route": "clarification",
-            "response": (
-                "Please provide your order number so I can "
-                "continue with your request."
-            ),
-        }
+        order_number = explicit_number
 
-    # ---------------------------------------------------------------
-    # 7. Safety evaluation
-    # ---------------------------------------------------------------
+    if explicit_id is not None:
 
-    safety = evaluate_action(
-        action
-    )
+        explicit_uuid = normalize_uuid(explicit_id)
 
-    print(
-        "DEBUG SAFETY DECISION:",
-        safety.decision,
-    )
+        if (
+            order_id is not None
+            and order_id != explicit_uuid
+        ):
 
-    print(
-        "DEBUG SAFETY RISK:",
-        safety.risk_level,
-    )
+            return reject(
+                "Please clarify which order you mean.",
+                "clarification",
+            )
 
-    # ---------------------------------------------------------------
-    # 8. Explicit deny
-    # ---------------------------------------------------------------
+        order_id = explicit_uuid
 
-    if safety.decision == ActionDecision.DENY:
+    if order_number is None and order_id is None:
 
-        return {
-            "success": False,
-            "action": action,
-            "order_id": order_id,
-            "order_number": order_number,
-            "route": "fallback",
-            "approval_required": False,
-            "response": (
-                "I cannot perform that operation."
-            ),
-        }
-
-    # ---------------------------------------------------------------
-    # 9. Approval required
-    # ---------------------------------------------------------------
-
-    if (
-        safety.decision
-        == ActionDecision.REQUIRE_APPROVAL
-    ):
-        """
-        IMPORTANT:
-
-        Do NOT create Approval here.
-
-        Instead, return the information required by
-        safety_review_node.
-
-        safety_review_node will persist:
-
-            AgentAction
-            Approval
-
-        in PostgreSQL.
-        """
-
-        return {
-            "success": False,
-            "action": action,
-            "order_id": order_id,
-            "order_number": order_number,
-            "route": "safety_review",
-            "approval_required": True,
-            "response": (
-                "Your request requires human approval "
-                "before it can be completed."
-            ),
-        }
-
-    # ---------------------------------------------------------------
-    # 10. LOW-RISK TOOL EXECUTION
-    # ---------------------------------------------------------------
+        return reject(
+            "Please provide your order number.",
+            "clarification",
+        )
 
     async with SessionLocal() as db:
+
+        if not await owns_conversation(
+            db,
+            conversation_id=conversation_id,
+            customer_id=customer_id,
+        ):
+
+            return reject(
+                "Unable to process this conversation."
+            )
+
+        order = await resolve_owned_order(
+            db,
+            customer_id=customer_id,
+            order_number=order_number,
+            order_id=order_id,
+        )
+
+        if order is None:
+
+            return reject(
+                "No matching order was found."
+            )
+
+        # Replace proposed references with canonical
+        # identifiers obtained from the database.
+
+        verified_order_id = str(order.id)
+        verified_order_number = order.order_number
+
+        if (
+            safety.decision
+            == ActionDecision.REQUIRE_APPROVAL
+        ):
+
+            if action != "cancel_order":
+
+                return reject(
+                    "That operation is not supported."
+                )
+
+            if order.status not in {
+                "pending",
+                "confirmed",
+                "processing",
+            }:
+
+                return reject(
+                    "This order cannot currently be cancelled."
+                )
+
+            return {
+                "success": False,
+                "action": action,
+                "order_id": verified_order_id,
+                "order_number": verified_order_number,
+                "route": "safety_review",
+                "approval_required": True,
+                "response": (
+                    "Your request requires human approval."
+                ),
+            }
 
         tool_result = await execute_tool(
             db=db,
             action=action,
-            order_id=order_reference,
-            customer_id=customer_id,
+            order_id=verified_order_id,
+            customer_id=str(customer_id),
         )
 
-    # ---------------------------------------------------------------
-    # 11. Generate customer response
-    # ---------------------------------------------------------------
+    safe_result = public_tool_result(
+        action,
+        tool_result,
+    )
+
+    if not safe_result or not safe_result.get("success"):
+
+        return reject(
+            "Unable to retrieve a matching order."
+        )
 
     response = await generate_action_response(
         customer_message=state["message"],
-        tool_result=tool_result,
+        tool_result=safe_result,
     )
 
     return {
-        "success": tool_result.get(
-            "success",
-            False,
-        ),
+        "success": True,
         "action": action,
-        "order_id": order_id,
-        "order_number": order_number,
-        "tool_result": tool_result,
+        "order_id": verified_order_id,
+        "order_number": verified_order_number,
+        "tool_result": safe_result,
         "response": response,
         "route": "action",
         "approval_required": False,
@@ -604,262 +618,132 @@ async def action_node(
 async def safety_review_node(
     state: CopilotState,
 ) -> dict:
-    """
-    Persistent human-approval workflow.
 
-    This node assumes that action_node has already:
-
-        - determined the action
-        - resolved order identifiers
-        - validated required parameters
-        - confirmed that the action requires approval
-
-    This node then:
-
-        1. Re-evaluates safety.
-        2. Creates AgentAction in PostgreSQL.
-        3. Creates Approval in PostgreSQL.
-        4. Stores both UUIDs in graph state.
-        5. Ends the graph.
-
-    The graph does NOT wait for human approval.
-    """
-
-    print(
-        "\n=============================="
-    )
-
-    print(
-        "DEBUG: SAFETY REVIEW NODE"
-    )
-
-    print(
-        "ACTION:",
-        state.get("action"),
-    )
-
-    print(
-        "ORDER ID:",
-        state.get("order_id"),
-    )
-
-    print(
-        "ORDER NUMBER:",
-        state.get("order_number"),
-    )
-
-    print(
-        "CUSTOMER ID:",
-        state.get("customer_id"),
-    )
-
-    print(
-        "==============================\n"
-    )
-
-    # ---------------------------------------------------------------
-    # 1. Get action
-    # ---------------------------------------------------------------
-
-    action = state.get(
-        "action"
-    )
-
-    if not action:
-
-        return {
-            "success": False,
-            "route": "clarification",
-            "approval_required": False,
-            "response": (
-                "I could not determine which action "
-                "requires approval."
-            ),
-        }
-
-    # ---------------------------------------------------------------
-    # 2. Conversation ID
-    # ---------------------------------------------------------------
-
-    conversation_id = state.get(
-        "conversation_id"
-    )
-
-    if not conversation_id:
+    def reject(message):
 
         return {
             "success": False,
             "route": "fallback",
+            "action": None,
+            "order_id": None,
+            "order_number": None,
             "approval_required": False,
-            "response": (
-                "I could not identify the conversation "
-                "for this approval request."
-            ),
+            "approval_id": None,
+            "agent_action_id": None,
+            "tool_result": {},
+            "response": message,
         }
 
-    try:
+    action = state.get("action")
 
-        conversation_uuid = UUID(
-            conversation_id
+    if (
+        action != "cancel_order"
+        or get_tool(action) is None
+        or state.get("approval_required") is not True
+    ):
+
+        return reject(
+            "The requested operation is not supported."
         )
 
-    except ValueError:
-
-        return {
-            "success": False,
-            "route": "fallback",
-            "approval_required": False,
-            "response": (
-                "The conversation identifier is invalid."
-            ),
-        }
-
-    # ---------------------------------------------------------------
-    # 3. Get business identifiers
-    # ---------------------------------------------------------------
-
-    order_id = state.get(
-        "order_id"
+    customer_id = normalize_uuid(
+        state.get("customer_id")
     )
 
-    order_number = state.get(
-        "order_number"
+    conversation_id = normalize_uuid(
+        state.get("conversation_id")
     )
 
-    customer_id = state.get(
-        "customer_id"
-    )
+    if customer_id is None or conversation_id is None:
 
-    # ---------------------------------------------------------------
-    # 4. Safety evaluation
-    # ---------------------------------------------------------------
+        return reject(
+            "Verified customer information is required."
+        )
 
-    safety = evaluate_action(
-        action
-    )
-
-    print(
-        "DEBUG SAFETY REVIEW DECISION:",
-        safety.decision,
-    )
-
-    print(
-        "DEBUG SAFETY REVIEW RISK:",
-        safety.risk_level,
-    )
-
-    print(
-        "DEBUG SAFETY REVIEW REASON:",
-        safety.reason,
-    )
-
-    # ---------------------------------------------------------------
-    # 5. DENY
-    # ---------------------------------------------------------------
-
-    if safety.decision == ActionDecision.DENY:
-
-        return {
-            "success": False,
-            "route": "fallback",
-            "action": action,
-            "order_id": order_id,
-            "order_number": order_number,
-            "approval_required": False,
-            "response": (
-                "The requested operation is not permitted."
-            ),
-        }
-
-    # ---------------------------------------------------------------
-    # 6. Safety must actually require approval
-    # ---------------------------------------------------------------
+    safety = evaluate_action(action)
 
     if (
         safety.decision
         != ActionDecision.REQUIRE_APPROVAL
     ):
 
-        return {
-            "success": False,
-            "route": "action",
-            "action": action,
-            "order_id": order_id,
-            "order_number": order_number,
-            "approval_required": False,
-            "response": (
-                "This operation no longer requires "
-                "human approval."
-            ),
-        }
+        return reject(
+            "The requested operation cannot be authorized."
+        )
 
-    # ---------------------------------------------------------------
-    # 7. Create AgentAction
-    # ---------------------------------------------------------------
+    order_id = state.get("order_id")
 
-    print(
-        "DEBUG: Creating AgentAction..."
+    order_number = state.get("order_number")
+
+    # The action node must supply both canonical references.
+
+    if order_id is None or order_number is None:
+
+        return reject(
+            "Verified order information is required."
+        )
+
+    async with SessionLocal() as db:
+
+        if not await owns_conversation(
+            db,
+            conversation_id=conversation_id,
+            customer_id=customer_id,
+        ):
+
+            return reject(
+                "Unable to process this conversation."
+            )
+
+        order = await resolve_owned_order(
+            db,
+            customer_id=customer_id,
+            order_number=order_number,
+            order_id=order_id,
+        )
+
+        if order is None:
+
+            return reject(
+                "No matching order was found."
+            )
+
+        if order.status not in {
+            "pending",
+            "confirmed",
+            "processing",
+        }:
+
+            return reject(
+                "This order cannot currently be cancelled."
+            )
+
+        verified_order_id = str(order.id)
+        verified_order_number = order.order_number
+
+    created = await create_pending_order_approval(
+        customer_id=customer_id,
+        conversation_id=conversation_id,
+        action=action,
+        order_id=verified_order_id,
+        order_number=verified_order_number,
     )
 
-    agent_action = await create_agent_action(
-        conversation_id=conversation_uuid,
-        action_type=action,
-        risk_level=safety.risk_level.value,
-        input_data={
-            "customer_id": customer_id,
-            "order_id": order_id,
-            "order_number": order_number,
-            "reason": safety.reason,
-        },
-    )
+    if created is None:
 
-    print(
-        "DEBUG AGENT ACTION ID:",
-        agent_action.id,
-    )
-
-    # ---------------------------------------------------------------
-    # 8. Create Approval
-    # ---------------------------------------------------------------
-
-    print(
-        "DEBUG: Creating Approval..."
-    )
-
-    approval = await create_approval(
-        agent_action_id=agent_action.id,
-        reason=safety.reason,
-    )
-
-    print(
-        "DEBUG APPROVAL ID:",
-        approval.id,
-    )
-
-    # ---------------------------------------------------------------
-    # 9. Return persistent approval information
-    # ---------------------------------------------------------------
+        return reject(
+            "The requested order operation is unavailable."
+        )
 
     return {
         "success": False,
         "route": "human_approval",
-
         "action": action,
-
-        "order_id": order_id,
-
-        "order_number": order_number,
-
+        "order_id": verified_order_id,
+        "order_number": verified_order_number,
         "approval_required": True,
-
-        "approval_id": str(
-            approval.id
-        ),
-
-        "agent_action_id": str(
-            agent_action.id
-        ),
-
+        "approval_id": created["approval_id"],
+        "agent_action_id": created["agent_action_id"],
         "response": (
             "Your request requires human approval "
             "before it can be completed."
@@ -990,61 +874,8 @@ def fallback_node(
 def update_conversation_node(
     state: CopilotState,
 ) -> dict:
-    """
-    Final graph node.
 
-    IMPORTANT:
-
-    This node intentionally returns an empty dictionary.
-
-    It must NOT reconstruct or overwrite graph state.
-
-    This prevents approval_id / agent_action_id from
-    accidentally being lost before the graph result is
-    returned to copilot_service.py.
-    """
-
-    print(
-        "\n=============================="
-    )
-
-    print(
-        "DEBUG: FINAL GRAPH STATE"
-    )
-
-    print(
-        "ROUTE:",
-        state.get("route"),
-    )
-
-    print(
-        "ACTION:",
-        state.get("action"),
-    )
-
-    print(
-        "APPROVAL REQUIRED:",
-        state.get("approval_required"),
-    )
-
-    print(
-        "APPROVAL ID:",
-        state.get("approval_id"),
-    )
-
-    print(
-        "AGENT ACTION ID:",
-        state.get("agent_action_id"),
-    )
-
-    print(
-        "ORDER NUMBER:",
-        state.get("order_number"),
-    )
-
-    print(
-        "==============================\n"
-    )
+    """Preserve the current invocation's final state."""
 
     return {}
 
@@ -1298,8 +1129,6 @@ def build_copilot_graph():
 # COMPILE GRAPH
 # -------------------------------------------------------------------
 
-memory = MemorySaver()
-
-copilot_graph = build_copilot_graph().compile(
-    checkpointer=memory
-)
+# Each invocation starts with fresh graph state.
+# Durable conversation memory and approvals live in PostgreSQL.
+copilot_graph = build_copilot_graph().compile()

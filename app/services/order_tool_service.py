@@ -3,6 +3,9 @@ from uuid import UUID
 from sqlalchemy import select
 
 from app.database.models.order import Order
+from app.services.tool_input_security import (
+    parse_order_reference,
+)
 
 
 def _parse_customer_uuid(customer_id: str | UUID) -> UUID | None:
@@ -19,35 +22,8 @@ def _parse_customer_uuid(customer_id: str | UUID) -> UUID | None:
 
 
 def _parse_order_reference(order_id: str | int):
-    """
-    Convert a customer-supplied order reference.
 
-    Supported formats:
-
-    1001
-    "1001"
-    "#1001"
-    UUID string
-    """
-
-    if order_id is None:
-        return None, None
-
-    value = str(order_id).strip()
-
-    # Allow "#1001"
-    if value.startswith("#"):
-        value = value[1:].strip()
-
-    # Customer-facing order number
-    if value.isdigit():
-        return "order_number", int(value)
-
-    # Backward-compatible UUID support
-    try:
-        return "uuid", UUID(value)
-    except ValueError:
-        return None, None
+    return parse_order_reference(order_id)
 
 
 async def get_order_status(
